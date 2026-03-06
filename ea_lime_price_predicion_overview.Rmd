@@ -1,0 +1,303 @@
+---
+title: "East Africa Agricultural Lime Price Model"
+subtitle: "Project Overview, Assumptions, and Outputs"
+authors: "Jordan Chamberlin, Bisrat Haile Gebrekidan, Lavinia Madaga"
+date: "`r format(Sys.time(), '%B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float:
+      collapsed: false
+    toc_depth: 3
+    theme: flatly
+    code_folding: hide
+    fig_width: 9
+    fig_height: 6
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+
+library(raster)
+library(sp)
+library(knitr)
+library(kableExtra)
+library(dplyr)
+
+proj_dir <- "C:/Users/JCHAMBERLIN/OneDrive - CIMMYT/PROJECTS/East_Africa_lime_price_modeling"
+data_dir <- file.path(proj_dir, "data")
+out_dir  <- file.path(proj_dir, "outputs")
+
+# Helper: check if a file exists and show a status badge
+file_status <- function(path, label = basename(path)) {
+  if (file.exists(path)) {
+    paste0('<span style="color:green">&#10003; ', label, '</span>')
+  } else {
+    paste0('<span style="color:#cc4400">&#10007; ', label, ' (not yet generated)</span>')
+  }
+}
+```
+
+---
+
+## 1. Background
+
+Agricultural lime (calcium carbonate / CaCO₃) is a key input for managing soil acidity, which affects a large share of smallholder farmland across East Africa. Access to affordable lime is constrained by supply geography: crushers are concentrated in a small number of locations, and transport costs cause delivered prices to increase sharply with distance from the plant gate.
+
+This project builds a **spatial price model** that predicts the delivered cost of agricultural lime at every 1 km × 1 km pixel across Ethiopia, Kenya, Rwanda, and Tanzania, by combining:
+
+1. Crusher gate prices (ex-factory, USD/MT)
+2. A travel-time cost surface (Weiss et al. 2018 motorized friction surface)
+3. A price build-up coefficient (β, USD/MT/minute of travel)
+
+The model produces two primary outputs:
+
+- **(a) Minimum delivered price raster** — the cheapest delivered price at each pixel, across all crushers
+- **(b) Marketshed raster** — which crusher provides the lowest delivered price at each pixel
+
+---
+
+## 2. Directory Structure
+
+```
+East_Africa_lime_price_modeling/
+├── code/
+│   ├── ea_lime_price_model.R      ← main modeling script
+│   └── ea_lime_overview.Rmd       ← this document
+├── data/
+│   ├── east_africa_lime_production_facilities.csv   ← crusher locations + contacts
+│   ├── friction/
+│   │   └── friction_weiss2018_ea.tif   ← auto-downloaded; cached
+│   ├── admin/
+│   │   └── [GADM country boundaries]   ← auto-downloaded; cached
+│   └── transition/
+│       ├── T_weiss2018_ea.rds          ← transition object (cached)
+│       └── T2_weiss2018_ea.rds         ← geo-corrected transition (cached)
+└── outputs/
+    ├── ea_lime_min_price_phase1_const55.tif
+    ├── ea_lime_marketshed_phase1_const55.tif
+    └── crusher_index_lookup.csv
+```
+
+### Output file status
+
+```{r status, results='asis'}
+files <- c(
+  file.path(data_dir, "friction",    "friction_weiss2018_ea.tif"),
+  file.path(data_dir, "transition",  "T2_weiss2018_ea.rds"),
+  file.path(out_dir,                 "ea_lime_min_price_phase1_const55.tif"),
+  file.path(out_dir,                 "ea_lime_marketshed_phase1_const55.tif"),
+  file.path(out_dir,                 "crusher_index_lookup.csv")
+)
+for (f in files) cat("-", file_status(f), "<br>\n")
+```
+
+---
+
+## 3. Crusher Facilities
+
+```{r facilities-table}
+crushers_file <- file.path(data_dir, "east_africa_lime_production_facilities.csv")
+crushers <- read.csv(crushers_file, stringsAsFactors = FALSE)
+
+crushers %>%
+  select(facility_name, country, admin1_region, latitude, longitude,
+         coordinate_type, phone, email) %>%
+  kable(
+    col.names = c("Facility", "Country", "Region", "Lat", "Lon",
+                  "Coord. type", "Phone", "Email"),
+    caption   = "Table 1. Crusher facilities included in the model.",
+    digits    = 3
+  ) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = TRUE, font_size = 12) %>%
+  column_spec(1, bold = TRUE) %>%
+  row_spec(which(crushers$country == "Ethiopia"), background = "#fff7e6") %>%
+  row_spec(which(crushers$country == "Kenya"),    background = "#e6f7e6") %>%
+  row_spec(which(crushers$country == "Rwanda"),   background = "#e6e6f7") %>%
+  row_spec(which(crushers$country == "Tanzania"), background = "#f7e6e6")
+```
+
+### Crusher location map
+
+```{r crusher-map, fig.cap="Figure 1. Crusher facility locations across East Africa."}
+dd.prj <- CRS("+proj=longlat +datum=WGS84 +no_defs")
+
+crusher_pts <- SpatialPointsDataFrame(
+  coords      = crushers[, c("longitude", "latitude")],
+  data        = crushers,
+  proj4string = dd.prj
+)
+
+country_colors <- c(Ethiopia = "#e67300", Kenya = "#1a7a1a",
+                    Rwanda   = "#1a1a99", Tanzania = "#99001a")
+pt_colors <- country_colors[crusher_pts$country]
+
+plot(crusher_pts, axes = TRUE, pch = 21, bg = pt_colors, cex = 1.8,
+     main = "Crusher Facilities — East Africa",
+     xlab = "Longitude", ylab = "Latitude")
+text(coordinates(crusher_pts)[, 1], coordinates(crusher_pts)[, 2],
+     labels = crushers$facility_name, cex = 0.55, pos = 4)
+legend("bottomright",
+       legend = names(country_colors), fill = country_colors,
+       title = "Country", cex = 0.8)
+```
+
+### Contact notes for price data collection
+
+```{r contact-notes}
+crushers %>%
+  select(facility_name, country, phone, email, contact_notes) %>%
+  kable(
+    col.names = c("Facility", "Country", "Phone", "Email", "Notes"),
+    caption   = "Table 2. Contact information for wholesale price inquiry."
+  ) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = TRUE, font_size = 12) %>%
+  column_spec(5, italic = TRUE, color = "grey40")
+```
+
+---
+
+## 4. Model Description
+
+### Price build-up formula
+
+For each crusher $i$ and each pixel $p$:
+
+$$\text{delivered\_price}_{i,p} = \text{gate\_price}_i + \beta \times \text{travel\_time}_{i,p}$$
+
+The output rasters are then:
+
+$$\text{min\_price}_p = \min_i \left\{ \text{delivered\_price}_{i,p} \right\}$$
+
+$$\text{marketshed}_p = \arg\min_i \left\{ \text{delivered\_price}_{i,p} \right\}$$
+
+### Travel time
+
+Travel time is computed using the `gdistance` package:
+
+1. The Weiss et al. (2018) friction surface (units: **minutes per meter**) defines the cost of traversing each pixel.
+2. `transition()` converts this to a conductance layer (speed = 1/friction), using 8-direction (queen's case) movement.
+3. `geoCorrection(type="c")` corrects for varying cell size with latitude and for longer diagonal connections.
+4. `accCost()` computes cumulative travel time (in **minutes**) from each crusher to every pixel.
+
+### Friction surface
+
+**Weiss et al. (2018)** — "A global map of travel time to cities to assess inequalities in accessibility in 2015." *Nature*, 553, 333–336. [https://doi.org/10.1038/nature25181](https://doi.org/10.1038/nature25181)
+
+- Motorized travel, ~1 km resolution
+- Downloaded automatically via `malariaAtlas::getRaster()`, East Africa region only
+- Cached to `data/friction/friction_weiss2018_ea.tif`
+
+> **Future work**: Replace with a custom friction surface derived from OpenStreetMap road network and land cover (see code comment in Section 2 of the model script).
+
+---
+
+## 5. Model Parameters and Assumptions
+
+### Gate prices
+
+```{r gate-price-table}
+phase1 <- data.frame(
+  Phase     = "Phase 1 (current)",
+  Scope     = "All 9 facilities",
+  Price     = "55 USD/MT (constant)",
+  Rationale = "Upper bound of documented ex-factory range. Conservative — understates affordability.",
+  Source    = "Literature review (Gatsby Africa; PMC)"
+)
+
+phase2 <- data.frame(
+  Phase     = "Phase 2 (pending)",
+  Scope     = "Per facility",
+  Price     = "Kenya: 50 | Ethiopia: 40 | Tanzania: 42 | Rwanda: 55* USD/MT",
+  Rationale = "Midpoints of country-specific literature ranges.",
+  Source    = "Literature review; *Rwanda assumed (no field data)"
+)
+
+rbind(phase1, phase2) %>%
+  kable(caption = "Table 3. Gate price assumptions by model phase.") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = TRUE)
+```
+
+### Transport cost coefficient (β)
+
+| Parameter | Value | Source | Status |
+|---|---|---|---|
+| β | 0.37 USD/MT/minute | Tanzania maize transport model (Chamberlin) | **Placeholder** |
+
+**Ways to improve the β estimate:**
+
+1. **Truck hire surveys** — collect USD/tonne/km from transporters in each country; divide by average road speed (~40 km/hr rural) to get USD/tonne/minute
+2. **Farm-level lime price regression** — regress observed farm prices on gate price + travel time if survey data become available
+3. **Sensitivity analysis** — run at β = 0.15, 0.37, 0.60 to bracket uncertainty (recommended before publication)
+4. **Country-specific β** — road quality, fuel price, and truck capacity norms vary; separate estimates per country may be warranted
+
+### Key data gaps and flags
+
+| Issue | Description | Priority |
+|---|---|---|
+| Rwanda gate prices | No field data; assumed 55 USD/MT | High |
+| β coefficient | Inherited from maize model; not lime-specific | High |
+| Coordinate accuracy | Most locations are town/district proxies, not plant-gate GPS | Medium |
+| Butajira (Ethiopia) | No contact found; existence unconfirmed | Medium |
+| Dodoma Cement (Tanzania) | No contact found | Low |
+| Kenya Calcium Products | Industrial-grade lime; agricultural applicability unconfirmed | Medium |
+
+---
+
+## 6. Model Outputs
+
+```{r check-outputs}
+min_price_file  <- file.path(out_dir, "ea_lime_min_price_phase1_const55.tif")
+marketshed_file <- file.path(out_dir, "ea_lime_marketshed_phase1_const55.tif")
+lookup_file     <- file.path(out_dir, "crusher_index_lookup.csv")
+outputs_exist   <- file.exists(min_price_file) && file.exists(marketshed_file)
+```
+
+```{r output-maps, eval=outputs_exist, fig.cap=c("Figure 2. Minimum delivered price (USD/MT).", "Figure 3. Least-cost crusher marketshed.")}
+min_price  <- raster(min_price_file)
+marketshed <- raster(marketshed_file)
+lookup     <- read.csv(lookup_file)
+
+# Minimum price map
+plot(min_price,
+     main = paste0("EA Lime: Minimum Delivered Price (USD/MT)\n",
+                   "Phase 1 — gate price = 55 USD/MT, β = 0.37 USD/MT/min"),
+     col  = rev(heat.colors(25)), axes = TRUE)
+
+# Marketshed map
+n <- nrow(lookup)
+plot(marketshed,
+     main   = "EA Lime: Least-Cost Crusher Marketshed (Phase 1)",
+     col    = rainbow(n),
+     breaks = seq(0.5, n + 0.5, by = 1),
+     axes   = TRUE)
+legend("bottomright",
+       legend = paste0(lookup$idx, ": ", lookup$facility),
+       fill   = rainbow(n), cex = 0.55, title = "Crusher")
+```
+
+```{r no-outputs-message, eval=!outputs_exist, results='asis'}
+cat("> **Outputs not yet generated.** Run `code/ea_lime_price_model.R` to produce the rasters, then re-knit this document.\n")
+```
+
+```{r lookup-table, eval=file.exists(lookup_file)}
+read.csv(lookup_file) %>%
+  kable(caption = "Table 4. Crusher index lookup (for interpreting marketshed raster values).") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE)
+```
+
+---
+
+## 7. References
+
+- Weiss, D.J. et al. (2018). A global map of travel time to cities to assess inequalities in accessibility in 2015. *Nature*, 553, 333–336. https://doi.org/10.1038/nature25181
+- Van Etten, J. (2017). R package gdistance: distances and routes on geographical grids. *Journal of Statistical Software*, 76(13). https://doi.org/10.18637/jss.v076.i13
+- Gatsby Africa (2021). Agricultural lime market development in Kenya. Gatsby Africa Competitive African Cotton Initiative.
+- PMC / USAID (various years). Ethiopia agricultural lime value chain analysis.
+
+---
+
+*Document generated by `code/ea_lime_overview.Rmd`. Knit to HTML for the full formatted version with maps.*

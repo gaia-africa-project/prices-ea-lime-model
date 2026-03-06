@@ -1,0 +1,28 @@
+# =============================================================================
+# East Africa Lime Price Model — .gitignore
+# =============================================================================
+
+# --- Large data files (not tracked; auto-downloaded by script) ---
+data/friction/
+data/admin/
+data/transition/
+
+# --- Tool/IDE folders ---
+stata-mcp-folder/
+.claude/
+
+# --- R artifacts ---
+.Rhistory
+.RData
+.Rproj.user/
+*.Rproj
+
+# --- OS artifacts ---
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- GIS auxiliary files ---
+*.tif.aux.xml
+*.tif.ovr
+*.tfw
